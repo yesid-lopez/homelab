@@ -1,6 +1,8 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["config:recommended"],
+  "extends": [
+    "config:recommended"
+  ],
   "flux": {
     "managerFilePatterns": [
       "/\\.yaml$/"
@@ -22,7 +24,9 @@
   "packageRules": [
     {
       "description": "Bump multica backend + frontend together (released from one monorepo tag)",
-      "matchDatasources": ["docker"],
+      "matchDatasources": [
+        "docker"
+      ],
       "matchPackageNames": [
         "ghcr.io/multica-ai/multica-backend",
         "ghcr.io/multica-ai/multica-web"
@@ -30,16 +34,41 @@
       "groupName": "multica images"
     },
     {
+      "description": "Delay kube-prometheus-stack updates until the Prometheus Helm index has propagated to Flux",
+      "matchManagers": [
+        "flux"
+      ],
+      "matchDatasources": [
+        "helm"
+      ],
+      "matchPackageNames": [
+        "kube-prometheus-stack"
+      ],
+      "minimumReleaseAge": "2 days",
+      "groupName": "kube-prometheus-stack chart",
+      "schedule": [
+        "before 9am on monday"
+      ]
+    },
+    {
       "description": "Group infrastructure controller updates",
-      "matchFileNames": ["infrastructure/**"],
+      "matchFileNames": [
+        "infrastructure/**"
+      ],
       "groupName": "infrastructure charts",
-      "schedule": ["before 9am on monday"]
+      "schedule": [
+        "before 9am on monday"
+      ]
     },
     {
       "description": "Group application chart updates",
-      "matchFileNames": ["apps/**"],
+      "matchFileNames": [
+        "apps/**"
+      ],
       "groupName": "application charts",
-      "schedule": ["before 9am on monday"]
+      "schedule": [
+        "before 9am on monday"
+      ]
     }
   ]
 }
