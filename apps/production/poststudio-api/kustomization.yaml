@@ -7,7 +7,6 @@ resources:
   - service.yaml
   - ingress.yaml
   - image-automation/
-  # Uncomment after `make encrypt` (see the *-secret.yaml templates in this dir).
-  # - sealed-poststudio-api-keys.yaml
-  # - sealed-minio-backup-credentials.yaml
-  # - sealed-registry-secrets.yaml
+  - sealed-poststudio-api-keys.yaml
+  - sealed-minio-backup-credentials.yaml
+  - sealed-registry-secrets.yaml
