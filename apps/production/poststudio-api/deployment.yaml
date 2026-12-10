@@ -18,7 +18,7 @@ spec:
     spec:
       containers:
       - name: poststudio-api
-        image: "registry.yesidlopez.de/poststudio-api:api-v0.1.0" # {"$imagepolicy": "poststudio:poststudio-api"}
+        image: "registry.yesidlopez.de/poststudio-api:api-v0.1.2" # {"$imagepolicy": "poststudio:poststudio-api"}
         ports:
         - containerPort: 8000
         env:
