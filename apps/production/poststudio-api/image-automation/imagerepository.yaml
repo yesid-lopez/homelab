@@ -1,0 +1,10 @@
+apiVersion: image.toolkit.fluxcd.io/v1
+kind: ImageRepository
+metadata:
+  name: poststudio-api
+  namespace: poststudio
+spec:
+  image: registry.yesidlopez.de/poststudio-api
+  interval: 1m
+  secretRef:
+    name: registry-secret
