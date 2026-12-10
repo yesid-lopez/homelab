@@ -18,4 +18,4 @@ resources:
 - client-sites
 - print3d-mcp
 - sticker-maker
-# - poststudio-api   # uncomment after sealing the secrets (see apps/production/poststudio-api/kustomization.yaml)
+- poststudio-api
