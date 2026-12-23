@@ -151,13 +151,15 @@ data:
                 token=token,
             )
 
-            pageviews = stats.get('pageviews', {}).get('value', 0)
-            pageviews_chg = stats.get('pageviews', {}).get('change', 0)
-            visitors = stats.get('visitors', {}).get('value', 0)
-            visitors_chg = stats.get('visitors', {}).get('change', 0)
-            visits = stats.get('visits', {}).get('value', 0)
-            visits_chg = stats.get('visits', {}).get('change', 0)
-            bounces = stats.get('bounces', {}).get('value', 0)
+            # Umami v3 returns plain numbers, with the previous period under "comparison"
+            previous = stats.get('comparison') or {}
+            pageviews = int(stats.get('pageviews') or 0)
+            pageviews_chg = pageviews - int(previous.get('pageviews') or 0)
+            visitors = int(stats.get('visitors') or 0)
+            visitors_chg = visitors - int(previous.get('visitors') or 0)
+            visits = int(stats.get('visits') or 0)
+            visits_chg = visits - int(previous.get('visits') or 0)
+            bounces = int(stats.get('bounces') or 0)
             bounce_rate = f"{round(bounces / visits * 100)}%" if visits > 0 else "N/A"
 
             print("Fetching metrics...")
