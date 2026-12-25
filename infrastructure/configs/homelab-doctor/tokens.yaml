@@ -1,0 +1,28 @@
+# These manifests hold no secret data. The cluster fills in each token, which is
+# then copied by hand to its machine. Delete one to revoke that machine.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: mac-token
+  namespace: homelab-doctor
+  annotations:
+    kubernetes.io/service-account.name: mac
+type: kubernetes.io/service-account-token
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: lulaclaw-token
+  namespace: homelab-doctor
+  annotations:
+    kubernetes.io/service-account.name: lulaclaw
+type: kubernetes.io/service-account-token
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: luloclaw-token
+  namespace: homelab-doctor
+  annotations:
+    kubernetes.io/service-account.name: luloclaw
+type: kubernetes.io/service-account-token
