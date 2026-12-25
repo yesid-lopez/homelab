@@ -13,12 +13,18 @@ import hashlib
 import http.client
 import json
 import os
+import shutil
 import socket
 import ssl
 import stat
+import subprocess
 import sys
+import time
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
@@ -31,6 +37,8 @@ REQUIRED_CONFIG = {
     "proxmox": ["server", "fingerprint", "token", "expectedVms"],
 }
 ICONS = {"ok": "✅", "warn": "⚠️ ", "fail": "❌", "unknown": "❓"}
+MULLVAD_APP = "/Applications/Mullvad VPN.app/Contents/Resources/mullvad"
+MAX_CLOCK_SKEW = timedelta(minutes=5)
 # Worst first. A known failure outranks an unknown, which outranks a warning.
 SEVERITY = ["fail", "unknown", "warn", "ok"]
 EXIT_CODES = {"ok": 0, "warn": 1, "fail": 2, "unknown": 3}
@@ -59,6 +67,25 @@ class Result:
     status: str  # ok | warn | fail | unknown
     summary: str
     fix: str | None = None
+
+
+@dataclass
+class Context:
+    cfg: dict
+    kube: KubeClient
+    proxmox: ProxmoxClient
+    now: datetime  # taken from the API server when it answers
+
+
+@dataclass(frozen=True)
+class Check:
+    group: str
+    needs: frozenset[str]  # "lan", "kube"
+    fn: Callable[[Context], list[Result]]
+
+    @property
+    def id(self) -> str:
+        return self.fn.__name__.removeprefix("check_")
 
 
 def load_config(path: Path) -> dict:
@@ -202,6 +229,129 @@ class ProxmoxClient:
         return answer["data"]
 
 
+def can_connect(target: str, timeout: float = 3) -> bool:
+    """A refused connection counts as unreachable: that is how a VPN blocks the LAN."""
+    host, _, port = target.rpartition(":")
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
+def find_mullvad() -> str | None:
+    if sys.platform != "darwin":
+        return None
+    return shutil.which("mullvad") or (MULLVAD_APP if os.path.exists(MULLVAD_APP) else None)
+
+
+def mullvad_blocks_lan() -> bool:
+    binary = find_mullvad()
+    if not binary:
+        return False
+    try:
+        answer = subprocess.run([binary, "lan", "get"], capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "block" in answer.stdout
+
+
+def check_network(ctx: Context) -> list[Result]:
+    targets = ctx.cfg["network"]["targets"]
+    with ThreadPoolExecutor(len(targets)) as pool:
+        if any(pool.map(can_connect, targets)):
+            return [Result("network.lan", "Red", "ok", "LAN accesible")]
+    if mullvad_blocks_lan():
+        summary, fix = "Mullvad bloquea la red local", "mullvad lan set allow"
+    else:
+        summary = "No hay acceso a la LAN"
+        fix = "Comprueba que estás en la red de casa y que ninguna VPN la bloquea"
+    return [Result("network.lan", "Red", "fail", summary, fix)]
+
+
+def check_kube_api(ctx: Context) -> list[Result]:
+    try:
+        ctx.kube.ready()
+    except CheckError as error:
+        if error.kind == "denied":
+            fix = "Renueva kubernetes.token en la configuración"
+            return [Result("cluster.api", "Cluster", "unknown", str(error), fix)]
+        fix = "En el nodo master: sudo systemctl status k3s"
+        return [Result("cluster.api", "Cluster", "fail", str(error), fix)]
+    return [Result("cluster.api", "Cluster", "ok", "La API de Kubernetes responde")]
+
+
+def adopt_server_time(ctx: Context) -> list[Result]:
+    """Ages use the server clock: a Raspberry Pi can boot with the wrong time."""
+    if ctx.kube.server_now is None:
+        return []
+    skew = abs(ctx.kube.server_now - ctx.now)
+    ctx.now = ctx.kube.server_now
+    if skew <= MAX_CLOCK_SKEW:
+        return []
+    minutes = int(skew.total_seconds() // 60)
+    summary = f"El reloj de este equipo difiere {minutes} min del cluster"
+    return [Result("network.clock", "Red", "warn", summary, "timedatectl status")]
+
+
+CHECKS: list[Check] = []
+
+
+def run(ctx: Context, checks: list[Check], deadline: float = 25) -> list[Result]:
+    end = time.monotonic() + deadline
+    pool = ThreadPoolExecutor(max_workers=32)
+
+    def collect(check: Check, future: Future) -> list[Result]:
+        try:
+            results = future.result(timeout=max(0, end - time.monotonic()))
+            problem = "La comprobación no devolvió nada"
+        except FutureTimeout:
+            results, problem = [], "No terminó a tiempo"
+        except CheckError as error:
+            results, problem = [], str(error)
+        except Exception as error:
+            results, problem = [], f"Error interno: {type(error).__name__}"
+        return results or [Result(check.id, check.group, "unknown", problem)]
+
+    def run_now(check: Check) -> list[Result]:
+        return collect(check, pool.submit(check.fn, ctx))
+
+    try:
+        results = run_now(Check("Red", frozenset(), check_network))
+        missing = {}
+        if results[0].status != "ok":
+            missing = dict.fromkeys(("lan", "kube"), "Sin comprobar: no hay acceso a la LAN")
+            results.append(Result("cluster.api", "Cluster", "unknown", missing["kube"]))
+        else:
+            api = run_now(Check("Cluster", frozenset(), check_kube_api))
+            if api[0].status == "ok":
+                results += adopt_server_time(ctx)
+            else:
+                missing["kube"] = "Sin comprobar: no hay acceso a la API de Kubernetes"
+            results += api
+
+        pending = []
+        for check in checks:
+            reason = next((missing[n] for n in sorted(check.needs) if n in missing), None)
+            pending.append((check, reason, None if reason else pool.submit(check.fn, ctx)))
+        for check, reason, future in pending:
+            if future is None:
+                results.append(Result(check.id, check.group, "unknown", reason))
+            else:
+                results += collect(check, future)
+        return results
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def diagnose(cfg: dict) -> tuple[list[Result], datetime]:
+    ctx = Context(
+        cfg, KubeClient(cfg["kubernetes"]), ProxmoxClient(cfg["proxmox"]), datetime.now(UTC)
+    )
+    results = run(ctx, CHECKS)
+    return results, ctx.now
+
+
 def overall(results: list[Result]) -> str:
     present = {r.status for r in results}
     return next((s for s in SEVERITY if s in present), "unknown")
@@ -255,8 +405,7 @@ def main(argv: list[str] | None = None) -> int:
 
     now = datetime.now(UTC)
     try:
-        load_config(args.config)
-        results: list[Result] = []
+        results, now = diagnose(load_config(args.config))
     except ConfigError as error:
         results = [Result("config", "Config", "unknown", str(error))]
     except Exception as error:  # an uncaught crash would exit 1, i.e. "warnings"

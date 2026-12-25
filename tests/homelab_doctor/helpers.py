@@ -87,3 +87,39 @@ class TlsServer:
         self.httpd.shutdown()
         self.httpd.server_close()
         self.tmp.cleanup()
+
+
+class FakeKube:
+    """Stands in for the network only: same surface as doctor.KubeClient."""
+
+    def __init__(self, items=None, prom=None, ready=None, server_now=NOW):
+        self._items, self._prom, self._ready = items or {}, prom or {}, ready
+        self.server_now = server_now
+
+    @staticmethod
+    def _answer(table, key):
+        for fragment, value in table.items():
+            if fragment in key:
+                if isinstance(value, Exception):
+                    raise value
+                return value
+        raise AssertionError(f"unexpected request: {key}")
+
+    def ready(self):
+        if self._ready:
+            raise self._ready
+
+    def items(self, path):
+        return self._answer(self._items, path)
+
+    def prom(self, query):
+        return self._answer(self._prom, query)
+
+
+def context(kube=None, proxmox=None, now=NOW, **cfg):
+    base = {"network": {"targets": ["192.0.2.1:80"]}, "agents": [], "webs": {}}
+    return doctor.Context(cfg=base | cfg, kube=kube or FakeKube(), proxmox=proxmox, now=now)
+
+
+def statuses(results):
+    return [(r.id, r.status) for r in results]
