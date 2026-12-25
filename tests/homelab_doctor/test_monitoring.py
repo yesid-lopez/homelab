@@ -97,7 +97,7 @@ class Agents(unittest.TestCase):
         server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
         return {"name": "Bot", "url": f"http://127.0.0.1:{server.server_port}/ready"}
 
     def test_agents(self):
