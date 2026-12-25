@@ -1,11 +1,14 @@
+import base64
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from helpers import NOW, doctor, run_main
+from helpers import NOW, TlsServer, doctor, run_main
 
 
 def results(*statuses):
@@ -75,6 +78,39 @@ class Config(unittest.TestCase):
         code, out, _ = run_main(["--json", "--config", "/no/existe"])
         self.assertEqual(code, 3)
         self.assertEqual(json.loads(out)["checks"][0]["id"], "config")
+
+
+class EndToEnd(unittest.TestCase):
+    def test_real_process_with_everything_down(self):
+        server = TlsServer()
+        self.addCleanup(server.close)
+        nowhere = "127.0.0.1:1"
+        config = {
+            "network": {"targets": [nowhere]},
+            "kubernetes": {
+                "server": f"https://{nowhere}",
+                "caData": base64.b64encode(server.pem.encode()).decode(),
+                "token": "tok-123",
+            },
+            "proxmox": {"server": f"https://{nowhere}", "fingerprint": "00", "token": "tok-456",
+                        "expectedVms": ["bot"]},
+            "agents": [{"name": "Bot", "url": f"http://{nowhere}/ready"}],
+            "webs": {"fallback": [nowhere]},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps(config))
+            path.chmod(0o600)
+            done = subprocess.run(
+                [sys.executable, doctor.__file__, "--json", "--config", str(path)],
+                capture_output=True, text=True, timeout=20,
+            )
+        self.assertEqual((done.returncode, done.stderr), (2, ""))
+        self.assertNotIn("tok-", done.stdout)
+        got = {c["id"]: c["status"] for c in json.loads(done.stdout)["checks"]}
+        self.assertEqual(got.pop("network.lan"), "fail")
+        self.assertEqual(got.pop("webs"), "fail")
+        self.assertEqual(set(got.values()), {"unknown"})
 
 
 class Rendering(unittest.TestCase):
