@@ -37,6 +37,16 @@ REQUIRED_CONFIG = {
     "proxmox": ["server", "fingerprint", "token", "expectedVms"],
 }
 ICONS = {"ok": "✅", "warn": "⚠️ ", "fail": "❌", "unknown": "❓"}
+# (namespace, cronjob, max hours since the last success). Same limits as
+# apps/production/public-status-api.
+WATCHED_BACKUPS = [
+    ("longhorn-system", "backup-daily", 26),
+    ("longhorn-system", "snapshot-daily", 26),
+    ("minio", "minio-mirror-backup", 12),
+    ("etcd-backup", "etcd-snapshot-offsite", 26),
+    ("etcd-backup", "sealed-secrets-keys-offsite", 26),
+]
+POSTGRES_BACKUP_MAX_HOURS = 26
 MULLVAD_APP = "/Applications/Mullvad VPN.app/Contents/Resources/mullvad"
 MAX_CLOCK_SKEW = timedelta(minutes=5)
 # Worst first. A known failure outranks an unknown, which outranks a warning.
@@ -294,7 +304,235 @@ def adopt_server_time(ctx: Context) -> list[Result]:
     return [Result("network.clock", "Red", "warn", summary, "timedatectl status")]
 
 
-CHECKS: list[Check] = []
+def key(item: dict) -> tuple[str, str]:
+    return item["metadata"].get("namespace", ""), item["metadata"]["name"]
+
+
+def condition(item: dict, kind: str) -> str | None:
+    conditions = item.get("status", {}).get("conditions") or []
+    return next((c.get("status") for c in conditions if c.get("type") == kind), None)
+
+
+def parse_time(value: str | None) -> datetime | None:
+    try:
+        return datetime.fromisoformat(value) if value else None
+    except ValueError:
+        return None
+
+
+def require(items: list, what: str) -> list:
+    """An empty list where there should be something proves nothing."""
+    if not items:
+        raise CheckError("bad-response", f"La API no devolvió {what}")
+    return items
+
+
+def hours(delta: timedelta) -> str:
+    return f"{delta.total_seconds() / 3600:.0f} h"
+
+
+def check_nodes(ctx: Context) -> list[Result]:
+    nodes = require(ctx.kube.items("/api/v1/nodes"), "ningún nodo")
+    down = [n["metadata"]["name"] for n in nodes if condition(n, "Ready") != "True"]
+    if down:
+        return [
+            Result(f"nodes.{n}", "Nodos", "fail", f"{n} no está listo", f"kubectl describe node {n}")
+            for n in down
+        ]
+    return [Result("nodes", "Nodos", "ok", f"{len(nodes)}/{len(nodes)} listos")]
+
+
+def check_workloads(ctx: Context) -> list[Result]:
+    results, total = [], 0
+    for kind in ("deployment", "statefulset", "daemonset"):
+        for item in ctx.kube.items(f"/apis/apps/v1/{kind}s"):
+            total += 1
+            ns, name = key(item)
+            status = item.get("status", {})
+            if kind == "daemonset":
+                want, have = status.get("desiredNumberScheduled", 0), status.get("numberReady", 0)
+            else:
+                want, have = item["spec"].get("replicas", 1), status.get("readyReplicas", 0)
+            if have < want:
+                summary = f"{ns}/{name}: {have}/{want} réplicas listas"
+                fix = f"kubectl -n {ns} describe {kind} {name}"
+                results.append(Result(f"workloads.{ns}.{name}", "Workloads", "fail", summary, fix))
+    if not total:
+        raise CheckError("bad-response", "La API no devolvió ningún workload")
+
+    last_success = {
+        key(c): parse_time(c.get("status", {}).get("lastSuccessfulTime"))
+        for c in ctx.kube.items("/apis/batch/v1/cronjobs")
+    }
+    watched = {(ns, name) for ns, name, _ in WATCHED_BACKUPS}
+    failed: dict[tuple[str, str], str] = {}  # CronJob or standalone Job -> last failed Job
+    for job in ctx.kube.items("/apis/batch/v1/jobs"):
+        if condition(job, "Failed") != "True":
+            continue
+        ns, name = key(job)
+        owners = job["metadata"].get("ownerReferences") or []
+        source = (ns, next((o["name"] for o in owners if o.get("kind") == "CronJob"), name))
+        created = parse_time(job["metadata"].get("creationTimestamp"))
+        recovered = last_success.get(source)
+        if source in watched or (recovered and created and recovered > created):
+            continue
+        failed[source] = name
+    for (ns, source), job_name in failed.items():
+        results.append(
+            Result(
+                f"jobs.{ns}.{source}",
+                "Workloads",
+                "warn",
+                f"{ns}/{source}: job fallido sin una ejecución correcta posterior",
+                f"kubectl -n {ns} describe job {job_name}",
+            )
+        )
+    return results or [Result("workloads", "Workloads", "ok", f"{total} workloads, 0 caídos")]
+
+
+def check_flux(ctx: Context) -> list[Result]:
+    results, total = [], 0
+    for kind, path in (
+        ("kustomization", "/apis/kustomize.toolkit.fluxcd.io/v1/kustomizations"),
+        ("helmrelease", "/apis/helm.toolkit.fluxcd.io/v2/helmreleases"),
+    ):
+        for item in ctx.kube.items(path):
+            total += 1
+            ns, name = key(item)
+            ready = condition(item, "Ready")
+            if item["spec"].get("suspend"):
+                status, text, verb = "warn", "suspendido", "resume"
+            elif ready == "True":
+                continue
+            elif ready == "False":
+                status, text, verb = "fail", "no está listo", "reconcile"
+            else:
+                status, text, verb = "warn", "todavía se está aplicando", "reconcile"
+            fix = f"flux {verb} {kind} {name} -n {ns}"
+            results.append(
+                Result(f"flux.{kind}.{ns}.{name}", "Flux", status, f"{kind} {name}: {text}", fix)
+            )
+    if not total:
+        raise CheckError("bad-response", "La API no devolvió ningún recurso de Flux")
+    return results or [Result("flux", "Flux", "ok", f"{total}/{total} sincronizados")]
+
+
+def check_longhorn(ctx: Context) -> list[Result]:
+    base = "/apis/longhorn.io/v1beta2/namespaces/longhorn-system"
+    volumes = require(ctx.kube.items(f"{base}/volumes"), "ningún volumen")
+    targets = require(ctx.kube.items(f"{base}/backuptargets"), "ningún destino de backups")
+    results = []
+    for volume in volumes:
+        name = volume["metadata"]["name"]
+        status = volume.get("status", {})
+        health = status.get("robustness")
+        # Longhorn cannot rate a detached volume, so "unknown" is normal there.
+        if health == "healthy" or (health == "unknown" and status.get("state") == "detached"):
+            continue
+        level = "fail" if health == "faulted" else "warn"
+        fix = f"kubectl -n longhorn-system describe volumes.longhorn.io {name}"
+        summary = f"Volumen {name}: {health or 'sin estado'}"
+        results.append(Result(f"longhorn.volume.{name}", "Longhorn", level, summary, fix))
+    for target in targets:
+        if target.get("status", {}).get("available") is not True:
+            name = target["metadata"]["name"]
+            fix = f"kubectl -n longhorn-system describe backuptargets.longhorn.io {name}"
+            summary = f"El destino de backups {name} no está disponible"
+            results.append(Result(f"longhorn.target.{name}", "Longhorn", "fail", summary, fix))
+    count = len(volumes)
+    return results or [Result("longhorn", "Longhorn", "ok", f"{count}/{count} volúmenes sanos")]
+
+
+POSTGRES_API = "/apis/postgresql.cnpg.io/v1"
+
+
+def check_postgres(ctx: Context) -> list[Result]:
+    clusters = require(ctx.kube.items(f"{POSTGRES_API}/clusters"), "ningún Postgres")
+    results = []
+    for cluster in clusters:
+        ns, name = key(cluster)
+        want = cluster["spec"].get("instances", 1)
+        have = cluster.get("status", {}).get("readyInstances", 0)
+        fix = f"kubectl -n {ns} describe clusters.postgresql.cnpg.io {name}"
+        if have < want:
+            summary = f"{name}: {have}/{want} instancias listas"
+            results.append(Result(f"postgres.{ns}.{name}", "Postgres", "fail", summary, fix))
+        elif condition(cluster, "ContinuousArchiving") == "False":
+            summary = f"{name}: el archivado de WAL está parado"
+            results.append(Result(f"postgres.{ns}.{name}", "Postgres", "warn", summary, fix))
+    return results or [Result("postgres", "Postgres", "ok", f"{len(clusters)}/{len(clusters)} sanos")]
+
+
+def rate_backup(
+    ctx: Context, good: datetime | None, last_run_failed: bool, max_hours: int
+) -> tuple[str, str]:
+    if good is None:
+        return "fail", "no hay ningún backup bueno"
+    age = ctx.now - good
+    if age > timedelta(hours=max_hours):
+        return "fail", f"el último bueno es de hace {hours(age)} (máximo {max_hours} h)"
+    if last_run_failed:
+        return "warn", f"falló la última ejecución; el último bueno es de hace {hours(age)}"
+    return "ok", ""
+
+
+def check_backups(ctx: Context) -> list[Result]:
+    results = []
+
+    def add(id_: str, name: str, status: str, text: str, fix: str) -> None:
+        if status != "ok":
+            results.append(Result(f"backups.{id_}", "Backups", status, f"{name}: {text}", fix))
+
+    cronjobs = {key(c): c for c in ctx.kube.items("/apis/batch/v1/cronjobs")}
+    for ns, name, max_hours in WATCHED_BACKUPS:
+        cronjob = cronjobs.get((ns, name))
+        if cronjob is None:
+            add(f"{ns}.{name}", name, "fail", "no existe el CronJob", f"kubectl -n {ns} get cronjobs")
+            continue
+        state = cronjob.get("status", {})
+        good = parse_time(state.get("lastSuccessfulTime"))
+        started = parse_time(state.get("lastScheduleTime"))
+        last_failed = bool(good and started and started > good and not state.get("active"))
+        status, text = rate_backup(ctx, good, last_failed, max_hours)
+        fix = f"kubectl -n {ns} create job --from=cronjob/{name} {name}-manual"
+        if status == "ok" and cronjob.get("spec", {}).get("suspend"):
+            status, text = "warn", "el CronJob está suspendido"
+            fix = f"kubectl -n {ns} describe cronjob {name}"
+        add(f"{ns}.{name}", name, status, text, fix)
+
+    # Cluster.status.lastSuccessfulBackup goes stale with the Barman plugin, so
+    # only the Backup objects are trusted.
+    clusters = require(ctx.kube.items(f"{POSTGRES_API}/clusters"), "ningún Postgres")
+    backups = ctx.kube.items(f"{POSTGRES_API}/backups")
+    for ns, name in map(key, clusters):
+        good, failed = None, None
+        for backup in backups:
+            if key(backup)[0] != ns or backup["spec"]["cluster"]["name"] != name:
+                continue
+            state = backup.get("status", {})
+            if state.get("phase") == "completed":
+                stopped = parse_time(state.get("stoppedAt"))
+                good = max(filter(None, (good, stopped)), default=None)
+            elif state.get("phase") == "failed":
+                created = parse_time(backup["metadata"].get("creationTimestamp"))
+                failed = max(filter(None, (failed, created)), default=None)
+        last_failed = bool(good and failed and failed > good)
+        status, text = rate_backup(ctx, good, last_failed, POSTGRES_BACKUP_MAX_HOURS)
+        add(f"{ns}.{name}", name, status, text, f"kubectl -n {ns} get backups.postgresql.cnpg.io")
+
+    total = len(WATCHED_BACKUPS) + len(clusters)
+    return results or [Result("backups", "Backups", "ok", f"{total}/{total} recientes")]
+
+
+CLUSTER = frozenset({"lan", "kube"})
+CHECKS = [
+    Check("Nodos", CLUSTER, check_nodes),
+    Check("Workloads", CLUSTER, check_workloads),
+    Check("Flux", CLUSTER, check_flux),
+    Check("Longhorn", CLUSTER, check_longhorn),
+    Check("Postgres", CLUSTER, check_postgres),
+    Check("Backups", CLUSTER, check_backups),
+]
 
 
 def run(ctx: Context, checks: list[Check], deadline: float = 25) -> list[Result]:
