@@ -1,7 +1,6 @@
 {
   "network": {
-    "targets": ["192.0.2.1:80", "192.0.2.10:8006"],
-    "publicProbe": "https://example.com"
+    "targets": ["192.0.2.1:80", "192.0.2.10:8006"]
   },
   "kubernetes": {
     "server": "https://192.0.2.20:6443",
