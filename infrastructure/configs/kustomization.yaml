@@ -4,3 +4,4 @@ resources:
 - metallb
 - cluster-issuers
 - longhorn
+- homelab-doctor
