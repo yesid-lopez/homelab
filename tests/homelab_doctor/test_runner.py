@@ -90,6 +90,15 @@ class Cluster(RunnerCase):
                 _, got = self.run_with(FakeKube(ready=doctor.CheckError(kind, "x")))
                 self.assertEqual(statuses(got)[1:], [("cluster.api", "fail"), ("good", "unknown")])
 
+    def test_webs_do_not_wait_for_an_api_known_to_be_down(self):
+        kube = FakeKube(ready=doctor.CheckError("timeout", "x"))
+        kube.items = mock.Mock(side_effect=AssertionError("API was queried"))
+        ctx = self.ctx(listener(self), kube=kube)
+        ctx.cfg["webs"] = {"fallback": ["www.example.com"]}
+        with mock.patch.object(doctor, "probe_web", return_value=(200, NOW + timedelta(days=60))):
+            got = doctor.run(ctx, [check(doctor.check_webs)])
+        self.assertEqual(statuses(got)[-1], ("webs", "ok"))
+
     def test_kube_rejecting_token_is_unknown_not_fail(self):
         _, got = self.run_with(FakeKube(ready=doctor.CheckError("denied", "x")))
         self.assertEqual(statuses(got)[1:], [("cluster.api", "unknown"), ("good", "unknown")])

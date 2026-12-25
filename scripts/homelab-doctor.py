@@ -21,10 +21,12 @@ import stat
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
@@ -62,6 +64,7 @@ SKIP_ALERTS = {
 DELIVERY_QUERY = (
     'sum(increase(alertmanager_notifications_failed_total{integration="webhook"}[15m]))'
 )
+CERTIFICATE_WARNING = timedelta(days=14)
 MULLVAD_APP = "/Applications/Mullvad VPN.app/Contents/Resources/mullvad"
 MAX_CLOCK_SKEW = timedelta(minutes=5)
 # Worst first. A known failure outranks an unknown, which outranks a warning.
@@ -100,6 +103,7 @@ class Context:
     kube: KubeClient
     proxmox: ProxmoxClient
     now: datetime  # taken from the API server when it answers
+    kube_up: bool = True
 
 
 @dataclass(frozen=True)
@@ -134,6 +138,21 @@ def load_config(path: Path) -> dict:
     return cfg
 
 
+@contextmanager
+def readable_errors(where: str):
+    """Turn network errors into a CheckError without leaking request details."""
+    try:
+        yield
+    except TimeoutError:
+        raise CheckError("timeout", f"{where} no respondió a tiempo") from None
+    except ssl.SSLError:
+        raise CheckError("bad-response", f"El certificado de {where} no es válido") from None
+    except OSError:
+        raise CheckError("unreachable", f"No se puede conectar con {where}") from None
+    except (http.client.HTTPException, ValueError):
+        raise CheckError("bad-response", f"{where} dio una respuesta inválida") from None
+
+
 def https_get(
     server: str,
     path: str,
@@ -148,7 +167,7 @@ def https_get(
     connection = http.client.HTTPSConnection(
         url.hostname, url.port or 443, timeout=timeout, context=context
     )
-    try:
+    with readable_errors(where), closing(connection):
         connection.connect()
         if fingerprint is not None:
             certificate = connection.sock.getpeercert(binary_form=True)
@@ -159,16 +178,6 @@ def https_get(
         connection.request("GET", path, headers={"Authorization": authorization})
         response = connection.getresponse()
         body = response.read()
-    except TimeoutError:
-        raise CheckError("timeout", f"{where} no respondió a tiempo") from None
-    except ssl.SSLError:
-        raise CheckError("bad-response", f"El certificado de {where} no es válido") from None
-    except OSError:
-        raise CheckError("unreachable", f"No se puede conectar con {where}") from None
-    except (http.client.HTTPException, ValueError):
-        raise CheckError("bad-response", f"{where} dio una respuesta inválida") from None
-    finally:
-        connection.close()
     if response.status in (401, 403):
         raise CheckError("denied", f"{where} rechazó el token (HTTP {response.status})")
     if response.status != 200:
@@ -591,6 +600,9 @@ def agent_is_ready(url: str) -> bool:
     try:
         with opener.open(url, timeout=5) as response:
             answer = json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        error.close()
+        return False
     except (OSError, ValueError, http.client.HTTPException):
         return False
     return isinstance(answer, dict) and (
@@ -653,6 +665,64 @@ def check_proxmox(ctx: Context) -> list[Result]:
     return results or [Result("proxmox", "Proxmox", "ok", f"{count}/{count} VMs encendidas")]
 
 
+def probe_web(
+    host: str, timeout: float = 4, context: ssl.SSLContext | None = None
+) -> tuple[int, datetime]:
+    """HTTP status of the home page and when the certificate expires."""
+    context = context or ssl.create_default_context()
+    connection = http.client.HTTPSConnection(host, timeout=timeout, context=context)
+    with readable_errors(host), closing(connection):
+        connection.connect()
+        expires = ssl.cert_time_to_seconds(connection.sock.getpeercert()["notAfter"])
+        connection.request("GET", "/", headers={"User-Agent": "homelab-doctor"})
+        return connection.getresponse().status, datetime.fromtimestamp(expires, UTC)
+
+
+def check_webs(ctx: Context) -> list[Result]:
+    webs = ctx.cfg.get("webs", {})
+    source = ""
+    try:
+        if not ctx.kube_up:
+            raise CheckError("unreachable", "La API de Kubernetes no responde")
+        ingresses = ctx.kube.items("/apis/networking.k8s.io/v1/ingresses")
+        rules = [r for i in ingresses for r in i.get("spec", {}).get("rules") or []]
+        hosts = {r["host"] for r in rules if r.get("host")}
+    except CheckError:
+        hosts, source = set(webs.get("fallback", [])), " (lista de respaldo)"
+    hosts = require(sorted(hosts - set(webs.get("ignore", []))), "ninguna web que revisar")
+
+    def attempt(host: str) -> tuple[str, str]:
+        try:
+            status, expires = probe_web(host)
+        except CheckError as error:
+            return "fail", str(error)
+        if status >= 500:
+            return "fail", f"{host} respondió HTTP {status}"
+        if expires - ctx.now < CERTIFICATE_WARNING:
+            return "warn", f"El certificado de {host} caduca el {expires:%Y-%m-%d}"
+        return "ok", ""
+
+    # More connections at once cause false timeouts on slow links.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        outcome = dict(zip(hosts, pool.map(attempt, hosts), strict=True))
+        failed = [h for h in hosts if outcome[h][0] == "fail"]
+        if len(failed) == len(hosts):
+            fix = "Comprueba internet, el router y kubectl -n nginx-ingress-controller get pods"
+            return [Result("webs", "Webs", "fail", f"No responde ninguna web{source}", fix)]
+        # Retrying a widespread outage would only run out of time.
+        if len(failed) * 2 < len(hosts):
+            outcome |= zip(failed, pool.map(attempt, failed), strict=True)
+
+    fixes = {"fail": "kubectl get ingress,pods -A", "warn": "kubectl get certificates -A"}
+    results = [
+        Result(f"webs.{host}", "Webs", status, text, fixes[status])
+        for host, (status, text) in outcome.items()
+        if status != "ok"
+    ]
+    count = len(hosts)
+    return results or [Result("webs", "Webs", "ok", f"{count}/{count} responden{source}")]
+
+
 LAN = frozenset({"lan"})
 CLUSTER = frozenset({"lan", "kube"})
 CHECKS = [
@@ -667,6 +737,7 @@ CHECKS = [
     Check("Envío", CLUSTER, check_alert_delivery),
     Check("Proxmox", LAN, check_proxmox),
     Check("Agentes", LAN, check_agents),
+    Check("Webs", frozenset(), check_webs),
 ]
 
 
@@ -703,6 +774,7 @@ def run(ctx: Context, checks: list[Check], deadline: float = 25) -> list[Result]
                 missing["kube"] = "Sin comprobar: no hay acceso a la API de Kubernetes"
             results += api
 
+        ctx.kube_up = "kube" not in missing
         pending = []
         for check in checks:
             reason = next((missing[n] for n in sorted(check.needs) if n in missing), None)
