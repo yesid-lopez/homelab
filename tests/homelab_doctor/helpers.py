@@ -1,8 +1,15 @@
 """Shared helpers. Every value here is invented: this repo is public."""
 import contextlib
+import hashlib
+import http.server
 import importlib.util
 import io
+import ssl
+import subprocess
 import sys
+import tempfile
+import threading
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -30,3 +37,53 @@ def run_main(argv):
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         code = doctor.main(argv)
     return code, out.getvalue(), err.getvalue()
+
+
+class TlsServer:
+    """A local HTTPS server with its own throwaway certificate."""
+
+    def __init__(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        cert, key = f"{self.tmp.name}/cert.pem", f"{self.tmp.name}/key.pem"
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "30",
+             "-keyout", key, "-out", cert, "-subj", "/CN=127.0.0.1",
+             "-addext", "subjectAltName=IP:127.0.0.1",
+             "-addext", "keyUsage=critical,digitalSignature,keyCertSign"],
+            check=True, capture_output=True,
+        )
+        self.pem = Path(cert).read_text()
+        self.fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(self.pem)).hexdigest()
+        self.requests = []  # (path, Authorization header)
+        self.status, self.body, self.delay, self.date = 200, "{}", 0, None
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                outer.requests.append((self.path, self.headers.get("Authorization")))
+                time.sleep(outer.delay)
+                with contextlib.suppress(OSError):
+                    self.send_response_only(outer.status)
+                    if outer.date:
+                        self.send_header("Date", outer.date)
+                    self.end_headers()
+                    self.wfile.write(outer.body.encode())
+
+            def log_message(self, *args):
+                pass
+
+        class Server(http.server.ThreadingHTTPServer):
+            def handle_error(self, *args):
+                pass  # rejected handshakes are expected here
+
+        self.httpd = Server(("127.0.0.1", 0), Handler)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        self.httpd.socket = context.wrap_socket(self.httpd.socket, server_side=True)
+        self.url = f"https://127.0.0.1:{self.httpd.server_port}"
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.tmp.cleanup()
