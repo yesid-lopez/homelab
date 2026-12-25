@@ -43,18 +43,10 @@ data:
         enableRemoteWriteReceiver: true
         additionalScrapeConfigs: []
       
+      # Internal only. Use Grafana, or port-forward
+      # svc/kube-prometheus-stack-prometheus 9090.
       ingress:
-        enabled: true
-        ingressClassName: nginx
-        annotations:
-          cert-manager.io/cluster-issuer: acme-issuer
-          external-dns.alpha.kubernetes.io/target: homelab.yesidlopez.de
-        hosts:
-          - prometheus.homelab.yesidlopez.de
-        tls:
-          - secretName: prometheus-tls
-            hosts:
-              - prometheus.homelab.yesidlopez.de
+        enabled: false
     
     grafana:
       enabled: false
@@ -81,18 +73,10 @@ data:
             memory: 256Mi
             cpu: 100m
       
+      # Internal only. Port-forward svc/kube-prometheus-stack-alertmanager 9093
+      # when needed.
       ingress:
-        enabled: true
-        ingressClassName: nginx
-        annotations:
-          cert-manager.io/cluster-issuer: acme-issuer
-          external-dns.alpha.kubernetes.io/target: homelab.yesidlopez.de
-        hosts:
-          - alertmanager.homelab.yesidlopez.de
-        tls:
-          - secretName: alertmanager-tls
-            hosts:
-              - alertmanager.homelab.yesidlopez.de
+        enabled: false
     
     nodeExporter:
       enabled: true
