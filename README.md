@@ -109,6 +109,53 @@ CloudNativePG clusters (`multica-postgres`, `lulo-cms-postgres`, `umami-postgres
 kubectl -n longhorn-system get backuptargets default -o jsonpath='{.spec.backupTargetURL} — available: {.status.available}'
 ```
 
+## Homelab Doctor
+
+`make doctor` checks the whole homelab and says what is wrong. It is read-only: it suggests fixes but never runs them. It works from outside the cluster, so it still answers when the cluster or Proxmox is down.
+
+It covers LAN access, nodes, workloads, Flux, Longhorn, Postgres, backups, recent reboots, alerts, Proxmox guests, the agents and the public sites.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | All good |
+| 1 | Warnings |
+| 2 | Failures |
+| 3 | No failures, but something could not be checked (❓) |
+
+Agents run `homelab-doctor --json` and get the same results with these exit codes. `make doctor` always exits 0.
+
+### Install on a machine
+
+It needs Python 3.11 or later and nothing else. Every machine has its own ServiceAccount (`infrastructure/configs/homelab-doctor`) and its own Proxmox token.
+
+1. In the Proxmox shell, create the read-only user once and one token per machine. Each token is shown a single time. The last command prints the certificate fingerprint.
+
+   ```bash
+   pveum user add doctor@pve
+   pveum acl modify /vms -user doctor@pve -role PVEAuditor
+
+   pveum user token add doctor@pve <machine> -privsep 1
+   pveum acl modify /vms -token 'doctor@pve!<machine>' -role PVEAuditor
+
+   openssl x509 -in /etc/pve/local/pve-ssl.pem -noout -fingerprint -sha256
+   ```
+
+2. From this repo, write the configuration with the cluster credentials already filled in:
+
+   ```bash
+   umask 077 && mkdir -p ~/.config/homelab-doctor
+   kubectl -n homelab-doctor get secret <machine>-token -o json |
+     jq --slurpfile example scripts/homelab-doctor.example.json \
+       '$example[0] * {kubernetes: {caData: .data["ca.crt"], token: (.data.token | @base64d)}}' \
+     > ~/.config/homelab-doctor/config.json
+   ```
+
+3. Edit that file: addresses, Proxmox token and fingerprint, and the guests that must be running. It holds credentials, so it never goes into git, and the doctor refuses to run if other users can read it.
+
+For another machine, write its file somewhere private, copy it over with `scp`, and copy `scripts/homelab-doctor.py` to `~/.local/bin/homelab-doctor`.
+
+To revoke a machine, remove its account from `infrastructure/configs/homelab-doctor` and run `pveum user token remove doctor@pve <machine>`.
+
 ## Secrets
 
 This homelab uses [Sealed Secrets](https://github.com/bitnami-labs/sealed-secrets) for secure secret management in GitOps.

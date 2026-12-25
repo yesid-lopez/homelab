@@ -20,4 +20,14 @@ endif
 	@kubeseal --validate --controller-name=sealed-secrets-controller --controller-namespace=flux-system < $(INPUT)
 	@echo "Sealed secret is valid"
 
-.PHONY: encrypt validate-sealed
+# Check the whole homelab. Read-only.
+# Usage: make doctor [ARGS=--json]
+# make reports any non-zero exit as its own error, so the exit code is dropped
+# here. Agents call scripts/homelab-doctor.py directly to get it.
+doctor:
+	@python3 scripts/homelab-doctor.py $(ARGS) || true
+
+test-doctor:
+	@python3 -m unittest discover -s tests/homelab_doctor
+
+.PHONY: encrypt validate-sealed doctor test-doctor

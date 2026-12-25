@@ -5,3 +5,9 @@
 private-key.pem
 private.key
 .claude/settings.local.json
+
+# Environment files and real homelab doctor configuration
+.env*
+homelab-doctor*.json
+!scripts/homelab-doctor.example.json
+__pycache__/
