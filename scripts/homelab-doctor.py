@@ -12,6 +12,7 @@ import base64
 import hashlib
 import http.client
 import json
+import math
 import os
 import shutil
 import socket
@@ -20,6 +21,7 @@ import stat
 import subprocess
 import sys
 import time
+import urllib.request
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
@@ -47,6 +49,19 @@ WATCHED_BACKUPS = [
     ("etcd-backup", "sealed-secrets-keys-offsite", 26),
 ]
 POSTGRES_BACKUP_MAX_HOURS = 26
+RECENT_BOOT = timedelta(hours=2)
+# Always firing by design, or already covered by another check.
+SKIP_ALERTS = {
+    "Watchdog",
+    "InfoInhibitor",
+    "KubeJobFailed",
+    "NodeRecentlyRebooted",
+    "AlertmanagerFailedToSendAlerts",
+    "AlertmanagerClusterFailedToSendAlerts",
+}
+DELIVERY_QUERY = (
+    'sum(increase(alertmanager_notifications_failed_total{integration="webhook"}[15m]))'
+)
 MULLVAD_APP = "/Applications/Mullvad VPN.app/Contents/Resources/mullvad"
 MAX_CLOCK_SKEW = timedelta(minutes=5)
 # Worst first. A known failure outranks an unknown, which outranks a warning.
@@ -524,6 +539,83 @@ def check_backups(ctx: Context) -> list[Result]:
     return results or [Result("backups", "Backups", "ok", f"{total}/{total} recientes")]
 
 
+def check_reboots(ctx: Context) -> list[Result]:
+    samples = require(ctx.kube.prom("node_boot_time_seconds"), "la hora de arranque de los nodos")
+    results = []
+    for sample in samples:
+        node = sample["metric"].get("instance", "?")
+        age = ctx.now - datetime.fromtimestamp(float(sample["value"][1]), UTC)
+        if age < RECENT_BOOT:
+            summary = f"{node} arrancó hace {age.total_seconds() / 60:.0f} min"
+            results.append(
+                Result(f"reboots.{node}", "Reinicios", "warn", summary, f"kubectl describe node {node}")
+            )
+    return results or [Result("reboots", "Reinicios", "ok", "Ninguno en las últimas 2 h")]
+
+
+def check_alerts(ctx: Context) -> list[Result]:
+    firing = ctx.kube.prom('ALERTS{alertstate="firing"}')
+    names = [a["metric"].get("alertname", "?") for a in firing]
+    if "Watchdog" not in names:  # it always fires while Prometheus evaluates rules
+        raise CheckError("bad-response", "Prometheus no está evaluando las alertas")
+    skip = SKIP_ALERTS | set(ctx.cfg.get("ignoreAlerts", []))
+    worst: dict[str, str] = {}
+    for name, alert in zip(names, firing, strict=True):
+        level = {"critical": "fail", "warning": "warn"}.get(alert["metric"].get("severity"))
+        if level and name not in skip:
+            worst[name] = min(level, worst.get(name, "ok"), key=SEVERITY.index)
+    if not worst:
+        return [Result("alerts", "Alertas", "ok", "Ninguna alerta activa")]
+    fix = "Revisa la alerta en Grafana"
+    return [
+        Result(f"alerts.{name}", "Alertas", level, f"{name} activa ({names.count(name)})", fix)
+        for name, level in worst.items()
+    ]
+
+
+def check_alert_delivery(ctx: Context) -> list[Result]:
+    samples = require(ctx.kube.prom(DELIVERY_QUERY), "los envíos de Alertmanager")
+    failures = float(samples[0]["value"][1])
+    if math.isnan(failures):
+        raise CheckError("bad-response", "La API no devolvió los envíos de Alertmanager")
+    if failures > 0:
+        fix = "kubectl -n prometheus logs alertmanager-kube-prometheus-stack-alertmanager-0"
+        summary = "Alertmanager no logra entregar alertas"
+        return [Result("alert_delivery", "Envío", "warn", summary, fix)]
+    return [Result("alert_delivery", "Envío", "ok", "Sin errores al entregar alertas")]
+
+
+def agent_is_ready(url: str) -> bool:
+    # The agents are on the LAN, so any proxy configured here must not be used.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url, timeout=5) as response:
+            answer = json.loads(response.read())
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
+    return isinstance(answer, dict) and (
+        answer.get("ready") is True or answer.get("status") == "ready"
+    )
+
+
+def check_agents(ctx: Context) -> list[Result]:
+    agents = ctx.cfg.get("agents")
+    if not agents:
+        raise CheckError("bad-response", "No hay agentes en la configuración")
+    results = []
+    for agent in agents:
+        name = agent["name"]
+        if agent_is_ready(agent["url"]):
+            results.append(Result(f"agents.{name}", "Agentes", "ok", f"{name} responde"))
+        else:
+            fix = f"Comprueba que el equipo de {name} está encendido y su servicio activo"
+            results.append(
+                Result(f"agents.{name}", "Agentes", "fail", f"{name} no responde bien", fix)
+            )
+    return results
+
+
+LAN = frozenset({"lan"})
 CLUSTER = frozenset({"lan", "kube"})
 CHECKS = [
     Check("Nodos", CLUSTER, check_nodes),
@@ -532,6 +624,10 @@ CHECKS = [
     Check("Longhorn", CLUSTER, check_longhorn),
     Check("Postgres", CLUSTER, check_postgres),
     Check("Backups", CLUSTER, check_backups),
+    Check("Reinicios", CLUSTER, check_reboots),
+    Check("Alertas", CLUSTER, check_alerts),
+    Check("Envío", CLUSTER, check_alert_delivery),
+    Check("Agentes", LAN, check_agents),
 ]
 
 
