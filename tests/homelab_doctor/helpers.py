@@ -116,7 +116,8 @@ class FakeKube:
         return self._answer(self._prom, query)
 
 
-def context(kube=None, proxmox=None, now=NOW, **cfg):
+def context(kube=None, proxmox=None, now=NOW, proxmox_cfg=None, **cfg):
+    cfg |= {"proxmox": proxmox_cfg} if proxmox_cfg else {}
     base = {"network": {"targets": ["192.0.2.1:80"]}, "agents": [], "webs": {}}
     return doctor.Context(cfg=base | cfg, kube=kube or FakeKube(), proxmox=proxmox, now=now)
 

@@ -615,6 +615,44 @@ def check_agents(ctx: Context) -> list[Result]:
     return results
 
 
+def check_proxmox(ctx: Context) -> list[Result]:
+    try:
+        guests = ctx.proxmox.get("/cluster/resources?type=vm")
+    except CheckError as error:
+        if error.kind in ("unreachable", "timeout"):
+            fix = "Comprueba que el host de Proxmox está encendido"
+            return [Result("proxmox", "Proxmox", "fail", str(error), fix)]
+        raise
+    by_name = {g.get("name"): g for g in guests}
+    results = []
+    for name in ctx.cfg["proxmox"]["expectedVms"]:
+        guest = by_name.get(name)
+        if guest is None:  # Proxmox hides what the token may not see
+            summary = f"{name}: no existe o el token no tiene permiso para verla"
+            fix = "En Proxmox: pveum acl list"
+            results.append(Result(f"proxmox.{name}", "Proxmox", "unknown", summary, fix))
+            continue
+        kind, vmid = guest["type"], guest["vmid"]
+        tool = "pct" if kind == "lxc" else "qm"
+        if guest.get("status") != "running":
+            fix = f"En Proxmox: {tool} start {vmid}"
+            results.append(
+                Result(f"proxmox.{name}", "Proxmox", "fail", f"{name} está apagada", fix)
+            )
+        onboot_id = f"proxmox.{name}.onboot"
+        try:
+            config = ctx.proxmox.get(f"/nodes/{guest['node']}/{kind}/{vmid}/config")
+        except CheckError as error:
+            results.append(Result(onboot_id, "Proxmox", "unknown", f"{name}: {error}"))
+            continue
+        if not config.get("onboot"):
+            fix = f"En Proxmox: {tool} set {vmid} --onboot 1"
+            summary = f'{name} no tiene "Start at boot"'
+            results.append(Result(onboot_id, "Proxmox", "warn", summary, fix))
+    count = len(ctx.cfg["proxmox"]["expectedVms"])
+    return results or [Result("proxmox", "Proxmox", "ok", f"{count}/{count} VMs encendidas")]
+
+
 LAN = frozenset({"lan"})
 CLUSTER = frozenset({"lan", "kube"})
 CHECKS = [
@@ -627,6 +665,7 @@ CHECKS = [
     Check("Reinicios", CLUSTER, check_reboots),
     Check("Alertas", CLUSTER, check_alerts),
     Check("Envío", CLUSTER, check_alert_delivery),
+    Check("Proxmox", LAN, check_proxmox),
     Check("Agentes", LAN, check_agents),
 ]
 
