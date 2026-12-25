@@ -103,9 +103,17 @@ class Cluster(RunnerCase):
         _, got = self.run_with(FakeKube(ready=doctor.CheckError("denied", "x")))
         self.assertEqual(statuses(got)[1:], [("cluster.api", "unknown"), ("good", "unknown")])
 
+    def test_certificate_problem_on_the_api_is_unknown_not_fail(self):
+        for kind in ("certificate", "not-yet-valid", "expired"):
+            with self.subTest(kind):
+                _, got = self.run_with(FakeKube(ready=doctor.CheckError(kind, "x")))
+                self.assertEqual(statuses(got)[1:], [("cluster.api", "unknown"), ("good", "unknown")])
+                self.assertIn("hora", got[1].fix)
+
     def test_now_uses_api_time_and_warns_on_clock_skew(self):
         ctx, got = self.run_with(FakeKube(server_now=NOW), now=NOW - timedelta(minutes=6))
         self.assertEqual(ctx.now, NOW)
+        self.assertFalse(ctx.clock_ok)
         self.assertIn(("network.clock", "warn"), statuses(got))
 
     def test_small_clock_difference_is_ignored(self):

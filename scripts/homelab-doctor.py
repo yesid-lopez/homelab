@@ -7,6 +7,14 @@ good. Suggested fixes are printed, never run.
 """
 from __future__ import annotations
 
+import sys
+
+# Before the other imports: on an old Python they fail, and Python would exit
+# with 1, which here means "warnings".
+if sys.version_info < (3, 11):
+    print("homelab-doctor necesita Python 3.11 o posterior", file=sys.stderr)
+    sys.exit(3)
+
 import argparse
 import base64
 import hashlib
@@ -19,14 +27,13 @@ import socket
 import ssl
 import stat
 import subprocess
-import sys
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
@@ -65,6 +72,11 @@ DELIVERY_QUERY = (
     'sum(increase(alertmanager_notifications_failed_total{integration="webhook"}[15m]))'
 )
 CERTIFICATE_WARNING = timedelta(days=14)
+# OpenSSL verify codes that can also mean that the local clock is wrong.
+CERTIFICATE_ERRORS = {
+    9: ("not-yet-valid", "aún no es válido según la hora de este equipo"),
+    10: ("expired", "ha caducado según la hora de este equipo"),
+}
 MULLVAD_APP = "/Applications/Mullvad VPN.app/Contents/Resources/mullvad"
 MAX_CLOCK_SKEW = timedelta(minutes=5)
 # Worst first. A known failure outranks an unknown, which outranks a warning.
@@ -85,7 +97,9 @@ class CheckError(Exception):
 
     def __init__(self, kind: str, message: str):
         super().__init__(message)
-        self.kind = kind  # unreachable | timeout | denied | bad-response
+        # unreachable | timeout | denied | bad-response
+        # Certificate rejected: certificate | not-yet-valid | expired
+        self.kind = kind
 
 
 @dataclass(frozen=True)
@@ -104,6 +118,7 @@ class Context:
     proxmox: ProxmoxClient
     now: datetime  # taken from the API server when it answers
     kube_up: bool = True
+    clock_ok: bool = True
 
 
 @dataclass(frozen=True)
@@ -145,8 +160,11 @@ def readable_errors(where: str):
         yield
     except TimeoutError:
         raise CheckError("timeout", f"{where} no respondió a tiempo") from None
+    except ssl.SSLCertVerificationError as error:
+        kind, problem = CERTIFICATE_ERRORS.get(error.verify_code, ("certificate", "no es válido"))
+        raise CheckError(kind, f"El certificado de {where} {problem}") from None
     except ssl.SSLError:
-        raise CheckError("bad-response", f"El certificado de {where} no es válido") from None
+        raise CheckError("bad-response", f"Falló la conexión segura con {where}") from None
     except OSError:
         raise CheckError("unreachable", f"No se puede conectar con {where}") from None
     except (http.client.HTTPException, ValueError):
@@ -310,6 +328,9 @@ def check_kube_api(ctx: Context) -> list[Result]:
         if error.kind == "denied":
             fix = "Renueva kubernetes.token en la configuración"
             return [Result("cluster.api", "Cluster", "unknown", str(error), fix)]
+        if error.kind in ("certificate", "not-yet-valid", "expired"):  # it did answer
+            fix = "Comprueba la hora de este equipo (date) y kubernetes.caData en la configuración"
+            return [Result("cluster.api", "Cluster", "unknown", str(error), fix)]
         fix = "En el nodo master: sudo systemctl status k3s"
         return [Result("cluster.api", "Cluster", "fail", str(error), fix)]
     return [Result("cluster.api", "Cluster", "ok", "La API de Kubernetes responde")]
@@ -323,9 +344,10 @@ def adopt_server_time(ctx: Context) -> list[Result]:
     ctx.now = ctx.kube.server_now
     if skew <= MAX_CLOCK_SKEW:
         return []
+    ctx.clock_ok = False
     minutes = int(skew.total_seconds() // 60)
     summary = f"El reloj de este equipo difiere {minutes} min del cluster"
-    return [Result("network.clock", "Red", "warn", summary, "timedatectl status")]
+    return [Result("network.clock", "Red", "warn", summary, "Corrige la hora de este equipo")]
 
 
 def key(item: dict) -> tuple[str, str]:
@@ -481,9 +503,14 @@ def check_postgres(ctx: Context) -> list[Result]:
         if have < want:
             summary = f"{name}: {have}/{want} instancias listas"
             results.append(Result(f"postgres.{ns}.{name}", "Postgres", "fail", summary, fix))
-        elif condition(cluster, "ContinuousArchiving") == "False":
+            continue
+        archiving = condition(cluster, "ContinuousArchiving")
+        if archiving == "False":
             summary = f"{name}: el archivado de WAL está parado"
             results.append(Result(f"postgres.{ns}.{name}", "Postgres", "warn", summary, fix))
+        elif archiving != "True":
+            summary = f"{name}: no se sabe si el archivado de WAL funciona"
+            results.append(Result(f"postgres.{ns}.{name}", "Postgres", "unknown", summary, fix))
     return results or [Result("postgres", "Postgres", "ok", f"{len(clusters)}/{len(clusters)} sanos")]
 
 
@@ -550,7 +577,12 @@ def check_backups(ctx: Context) -> list[Result]:
 
 def check_reboots(ctx: Context) -> list[Result]:
     samples = require(ctx.kube.prom("node_boot_time_seconds"), "la hora de arranque de los nodos")
-    results = []
+    nodes = {n["metadata"]["name"] for n in ctx.kube.items("/api/v1/nodes")}
+    silent = sorted(nodes - {s["metric"].get("instance") for s in samples})
+    results = [
+        Result(f"reboots.{node}", "Reinicios", "unknown", f"{node}: Prometheus no tiene datos")
+        for node in silent
+    ]
     for sample in samples:
         node = sample["metric"].get("instance", "?")
         age = ctx.now - datetime.fromtimestamp(float(sample["value"][1]), UTC)
@@ -646,10 +678,17 @@ def check_proxmox(ctx: Context) -> list[Result]:
             continue
         kind, vmid = guest["type"], guest["vmid"]
         tool = "pct" if kind == "lxc" else "qm"
-        if guest.get("status") != "running":
+        state = guest.get("status") or "unknown"
+        if state == "stopped":
             fix = f"En Proxmox: {tool} start {vmid}"
             results.append(
                 Result(f"proxmox.{name}", "Proxmox", "fail", f"{name} está apagada", fix)
+            )
+        elif state != "running":
+            level = "unknown" if state == "unknown" else "fail"
+            fix = f"En Proxmox: {tool} status {vmid} --verbose"
+            results.append(
+                Result(f"proxmox.{name}", "Proxmox", level, f"{name}: estado {state}", fix)
             )
         onboot_id = f"proxmox.{name}.onboot"
         try:
@@ -680,14 +719,18 @@ def probe_web(
 
 def check_webs(ctx: Context) -> list[Result]:
     webs = ctx.cfg.get("webs", {})
-    source = ""
+    results = []
     try:
         if not ctx.kube_up:
             raise CheckError("unreachable", "La API de Kubernetes no responde")
+        source = ""
         ingresses = ctx.kube.items("/apis/networking.k8s.io/v1/ingresses")
         rules = [r for i in ingresses for r in i.get("spec", {}).get("rules") or []]
         hosts = {r["host"] for r in rules if r.get("host")}
-    except CheckError:
+    except CheckError as error:
+        if ctx.kube_up:  # otherwise cluster.api already reports it
+            summary = f"No se pudo leer la lista de webs: {error}"
+            results.append(Result("webs.list", "Webs", "unknown", summary))
         hosts, source = set(webs.get("fallback", [])), " (lista de respaldo)"
     hosts = require(sorted(hosts - set(webs.get("ignore", []))), "ninguna web que revisar")
 
@@ -695,7 +738,8 @@ def check_webs(ctx: Context) -> list[Result]:
         try:
             status, expires = probe_web(host)
         except CheckError as error:
-            return "fail", str(error)
+            clock = error.kind == "not-yet-valid" or (error.kind == "expired" and not ctx.clock_ok)
+            return ("clock" if clock else "fail"), str(error)
         if status >= 500:
             return "fail", f"{host} respondió HTTP {status}"
         if expires - ctx.now < CERTIFICATE_WARNING:
@@ -706,21 +750,29 @@ def check_webs(ctx: Context) -> list[Result]:
     with ThreadPoolExecutor(max_workers=8) as pool:
         outcome = dict(zip(hosts, pool.map(attempt, hosts), strict=True))
         failed = [h for h in hosts if outcome[h][0] == "fail"]
-        if len(failed) == len(hosts):
-            fix = "Comprueba internet, el router y kubectl -n nginx-ingress-controller get pods"
-            return [Result("webs", "Webs", "fail", f"No responde ninguna web{source}", fix)]
         # Retrying a widespread outage would only run out of time.
-        if len(failed) * 2 < len(hosts):
+        if len(failed) <= 8:
             outcome |= zip(failed, pool.map(attempt, failed), strict=True)
+            failed = [h for h in hosts if outcome[h][0] == "fail"]
 
+    if len(failed) == len(hosts):
+        fix = "Comprueba internet, el router y kubectl -n nginx-ingress-controller get pods"
+        summary = f"No responde ninguna web{source}"
+        return [*results, Result("webs", "Webs", "fail", summary, fix)]
     fixes = {"fail": "kubectl get ingress,pods -A", "warn": "kubectl get certificates -A"}
-    results = [
+    problems = [
         Result(f"webs.{host}", "Webs", status, text, fixes[status])
         for host, (status, text) in outcome.items()
-        if status != "ok"
+        if status in fixes
     ]
     count = len(hosts)
-    return results or [Result("webs", "Webs", "ok", f"{count}/{count} responden{source}")]
+    unclear = sum(status == "clock" for status, _ in outcome.values())
+    if unclear:
+        summary = f"{unclear} webs sin comprobar: la hora de este equipo parece incorrecta"
+        fix = "Corrige la hora de este equipo"
+        problems.append(Result("webs.clock", "Webs", "unknown", summary, fix))
+    good = Result("webs", "Webs", "ok", f"{count}/{count} responden{source}")
+    return results + (problems or [good])
 
 
 LAN = frozenset({"lan"})
@@ -865,8 +917,15 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    code = main()
-    sys.stdout.flush()
-    sys.stderr.flush()
+    # Python would exit with 1 on its own errors, which here means "warnings".
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+        code = main()
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except BaseException as error:
+        code = EXIT_CODES["unknown"]
+        with suppress(Exception):
+            print(f"Error interno: {type(error).__name__}", file=sys.stderr, flush=True)
     # Skip interpreter shutdown, which would wait for any check still hanging.
     os._exit(code)

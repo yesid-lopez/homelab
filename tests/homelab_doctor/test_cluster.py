@@ -145,7 +145,8 @@ class Postgres(Case):
         }
 
     def test_postgres(self):
-        for args, want in [((1, "True"), "ok"), ((0, "True"), "fail"), ((1, "False"), "warn")]:
+        for args, want in [((1, "True"), "ok"), ((0, "True"), "fail"), ((1, "False"), "warn"),
+                           ((1, "Unknown"), "unknown"), ((1, None), "unknown")]:
             with self.subTest(args):
                 self.assertStatus(doctor.check_postgres, {"/clusters": [self.cluster(*args)]}, want)
 

@@ -21,7 +21,8 @@ WATCHDOG = alert("Watchdog", "none")
 class Reboots(unittest.TestCase):
     def run_with(self, **age):
         boot = (NOW - timedelta(**age)).timestamp()
-        kube = FakeKube(prom={"node_boot_time_seconds": [sample(boot, instance="n1")]})
+        nodes = [{"metadata": {"name": "n1"}}]
+        kube = FakeKube({"/nodes": nodes}, {"node_boot_time_seconds": [sample(boot, instance="n1")]})
         return doctor.check_reboots(context(kube))
 
     def test_recent_boot_is_warning(self):
@@ -35,7 +36,13 @@ class Reboots(unittest.TestCase):
 
     def test_no_data_is_unknown(self):
         with self.assertRaises(doctor.CheckError):
-            doctor.check_reboots(context(FakeKube(prom={"node_boot": []})))
+            doctor.check_reboots(context(FakeKube({"/nodes": []}, {"node_boot": []})))
+
+    def test_node_without_data_is_unknown_not_ok(self):
+        nodes = [{"metadata": {"name": "n1"}}, {"metadata": {"name": "n2"}}]
+        boot = (NOW - timedelta(hours=9)).timestamp()
+        kube = FakeKube({"/nodes": nodes}, {"node_boot": [sample(boot, instance="n1")]})
+        self.assertEqual(statuses(doctor.check_reboots(context(kube))), [("reboots.n2", "unknown")])
 
 
 class Alerts(unittest.TestCase):

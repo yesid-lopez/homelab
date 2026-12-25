@@ -39,6 +39,14 @@ class Proxmox(unittest.TestCase):
         self.assertEqual(statuses(got), [("proxmox.bot", "fail")])
         self.assertEqual(got[0].fix, "En Proxmox: qm start 101")
 
+    def test_other_states_are_not_called_switched_off(self):
+        for status, want in [("unknown", "unknown"), (None, "unknown"), ("paused", "fail")]:
+            with self.subTest(status):
+                got = self.run_with([guest(status=status)], self.config(onboot=1))
+                self.assertEqual(statuses(got), [("proxmox.bot", want)])
+                self.assertNotIn("apagada", got[0].summary)
+                self.assertNotIn("start", got[0].fix or "")
+
     def test_missing_or_zero_onboot_is_warning_with_fix(self):
         for values in ({}, {"onboot": 0}):
             with self.subTest(values):
