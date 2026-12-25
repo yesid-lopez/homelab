@@ -1,5 +1,6 @@
 import base64
 import socket
+import ssl
 import unittest
 from datetime import UTC, datetime
 
@@ -80,8 +81,17 @@ class Kube(ClientCase):
         self.assertKind("unreachable", lambda: self.kube(url=url).get("/x"))
 
     def test_wrong_ca_is_rejected_before_sending(self):
-        self.assertKind("bad-response", lambda: self.kube(pem=self.other.pem).get("/x"))
+        self.assertKind("certificate", lambda: self.kube(pem=self.other.pem).get("/x"))
         self.assertEqual(self.server.requests, [])
+
+    def test_certificate_dates_that_do_not_fit_the_clock(self):
+        for code, kind in [(9, "not-yet-valid"), (10, "expired"), (18, "certificate")]:
+            error = ssl.SSLCertVerificationError("x")
+            error.verify_code = code
+            with self.subTest(code), self.assertRaises(doctor.CheckError) as caught:
+                with doctor.readable_errors("host"):
+                    raise error
+            self.assertEqual(caught.exception.kind, kind)
 
     def test_server_now_comes_from_date_header(self):
         self.server.date = "Sat, 10 Jan 2026 12:00:00 GMT"

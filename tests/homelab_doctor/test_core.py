@@ -113,6 +113,38 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(set(got.values()), {"unknown"})
 
 
+class ProcessErrors(unittest.TestCase):
+    """Python exits 1 on its own errors, which here would mean "warnings"."""
+
+    def run_script(self, *argv, **kw):
+        return subprocess.run(argv, capture_output=True, text=True, timeout=20, **kw)
+
+    def test_output_error_exits_3(self):
+        done = self.run_script(
+            "/bin/sh", "-c", f'"{sys.executable}" "{doctor.__file__}" --config /no/existe >&-'
+        )
+        self.assertEqual(done.returncode, 3)
+
+    def test_ascii_terminal_still_works(self):
+        env = os.environ | {"PYTHONIOENCODING": "ascii", "PYTHONUTF8": "0"}
+        done = subprocess.run(
+            [sys.executable, doctor.__file__, "--config", "/no/existe"],
+            capture_output=True, timeout=20, env=env,
+        )
+        self.assertEqual(done.returncode, 3)
+        self.assertIn("❓", done.stdout.decode("utf-8"))
+
+    def test_old_python_exits_3_with_a_clear_message(self):
+        program = (
+            "import sys, runpy; sys.version_info = (3, 9, 6); "
+            f"runpy.run_path({doctor.__file__!r}, run_name='__main__')"
+        )
+        done = self.run_script(sys.executable, "-c", program)
+        self.assertEqual(done.returncode, 3)
+        self.assertIn("Python 3.11", done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+
+
 class Rendering(unittest.TestCase):
     def test_json_shape(self):
         got = doctor.render_json([doctor.Result("a", "g", "fail", "s", "f")], "h", NOW)
