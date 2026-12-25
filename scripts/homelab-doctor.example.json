@@ -1,0 +1,23 @@
+{
+  "network": {
+    "targets": ["192.0.2.1:80", "192.0.2.10:8006"],
+    "publicProbe": "https://example.com"
+  },
+  "kubernetes": {
+    "server": "https://192.0.2.20:6443",
+    "caData": "<cluster CA, base64>",
+    "token": "<service account token>"
+  },
+  "proxmox": {
+    "server": "https://192.0.2.10:8006",
+    "fingerprint": "<certificate SHA-256>",
+    "token": "doctor@pve!mac=<uuid>",
+    "expectedVms": ["agent-vm", "homeassistant"]
+  },
+  "agents": [
+    { "name": "OpenClaw", "url": "http://192.0.2.30:18789/ready" },
+    { "name": "picoclaw", "url": "http://192.0.2.31:18790/ready" }
+  ],
+  "webs": { "fallback": ["www.example.com"], "ignore": [] },
+  "ignoreAlerts": ["KubeCPUOvercommit", "KubeMemoryOvercommit"]
+}
